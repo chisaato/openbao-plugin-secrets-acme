@@ -62,7 +62,7 @@ func autoRenewPutEntry(t *testing.T, b *backend, ctx context.Context, s logical.
 	acc, err := b.getAccount(ctx, s, "le")
 	require.NoError(t, err)
 	require.NotNil(t, acc)
-	key := cacheKey(acc, domains)
+	key := cacheKey(acc, "EC256", domains)
 	require.NoError(t, b.cachePut(ctx, s, key, &cacheEntry{
 		Users: users, Account: account, Role: role, CN: cn, Domains: domains,
 		CertificatePEM: certPEM, PrivateKeyPEM: "K", IssuerCertificatePEM: "I",

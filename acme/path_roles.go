@@ -73,6 +73,8 @@ func pathRoles(b *backend) []*framework.Path {
 		"disable_cert_reuse": {Type: framework.TypeBool, Description: "禁用 account 级证书覆盖复用（泛域名服务单域请求）。"},
 		"cache_for_ratio":    {Type: framework.TypeInt, Default: 70, Description: "剩余寿命低于总寿命该百分比时重签；(0,100]。"},
 		"output_kv_mount":    {Type: framework.TypeString, Description: "证书同步输出到该 KV mount（certs/{cert_id}）；空=不输出。"},
+		"key_type":           {Type: framework.TypeString, Default: certKeyTypeDefault, Description: "证书密钥类型：" + certKeyTypesHelp + "。默认 EC256（ECC P-256）：当前公认安全基线，签发/握手最快、体积最小；P-384 仅在需要更长安全余量或合规要求时选；RSA-3072 强度与 P-256 相当但开销更高，仅在客户端必须 RSA 时选。区别于 account.key_type（账号身份密钥，创建后不可改）。"},
+		"preferred_chain":    {Type: framework.TypeString, Description: `默认偏好证书链（RFC 8555 alternate chain，按 issuer CN 子串匹配，如 "ISRG Root X1"）；certs 请求可用 preferred_chain 单次覆盖。空=CA 默认链。变更只影响之后的新签发，既有缓存条目不变（需 force=true 立即重签）。`},
 	}
 	entry := &framework.Path{
 		Pattern: "roles/" + framework.GenericNameRegex("name"),
@@ -100,6 +102,9 @@ func pathRoles(b *backend) []*framework.Path {
 						"disable_cert_reuse": role.DisableCertReuse,
 						"cache_for_ratio":    role.CacheForRatio,
 						"output_kv_mount":    role.OutputKVMount,
+						// key_type 回显生效值：旧 role 条目零值空串按默认 EC256 展示。
+						"key_type":        string(resolveCertKeyType(role)),
+						"preferred_chain": role.PreferredChain,
 					}}, nil
 				},
 			},
@@ -144,7 +149,7 @@ func (b *backend) pathRoleWrite(ctx context.Context, req *logical.Request, d *fr
 	if err != nil {
 		return nil, err
 	}
-	role := &roleEntry{CacheForRatio: 70}
+	role := &roleEntry{CacheForRatio: 70, KeyType: certKeyTypeDefault}
 	if existing != nil {
 		role = existing
 	}
@@ -200,6 +205,19 @@ func (b *backend) pathRoleWrite(ctx context.Context, req *logical.Request, d *fr
 	}
 	if o, ok := d.GetOk("output_kv_mount"); ok {
 		role.OutputKVMount = o.(string)
+	}
+	// key_type：显式携带时校验证书密钥白名单（区别于 account.key_type 的账号
+	// 身份密钥白名单）。空串无法经 GetOk 读到（与 output_kv_mount 同一局限），
+	// 默认值 EC256 时创建即落存储显式值。
+	if v, ok := d.GetOk("key_type"); ok {
+		typed := v.(string)
+		if _, valid := certKeyTypes[typed]; !valid {
+			return logical.ErrorResponse("key_type 必须是 %s（证书公钥类型；账号身份密钥类型请配置 account 的 key_type）", certKeyTypesHelp), nil
+		}
+		role.KeyType = typed
+	}
+	if v, ok := d.GetOk("preferred_chain"); ok {
+		role.PreferredChain = v.(string)
 	}
 
 	item, err := logical.StorageEntryJSON(storageKeyRoles+name, role)

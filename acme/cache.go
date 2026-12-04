@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/chisaato/openbao-plugin-secrets-acme/pkg/storage"
+	"github.com/go-acme/lego/v5/certcrypto"
 	"github.com/openbao/openbao/sdk/v2/logical"
 )
 
@@ -22,14 +23,16 @@ const storageKeyCache = storage.StorageKeyCache
 type cacheEntry = storage.CacheEntry
 
 // cacheKey 只由真正决定证书输出的要素派生:CA 环境(ServerURL)、ACME 账号
-// 身份(账号私钥)、CSR 公钥类型(KeyType)与域名集合。role 白名单、缓存
-// 策略、KV 输出配置等客户端策略不参与——role/account 的非签发字段变更或
-// account 改名都不再使 Cert ID 漂移。
+// 身份(账号私钥)、证书公钥类型(keyType)与域名集合。role 白名单、缓存
+// 策略、偏好证书链(preferred_chain:同一张证书的不同下载形态)、KV 输出配
+// 置等客户端策略不参与——role/account 的非签发字段变更或 account 改名都
+// 不再使 Cert ID 漂移。keyType 参与 key:role 切换证书密钥类型后,同域名
+// 自然走新条目而不是命中旧类型缓存。
 // 各字段间以 \x00 分隔,避免字符串拼接产生歧义(如跨字段内容错位拼合)。
-func cacheKey(account *storage.AccountEntry, domains []string) string {
+func cacheKey(account *storage.AccountEntry, keyType certcrypto.KeyType, domains []string) string {
 	sorted := append([]string(nil), domains...)
 	sort.Strings(sorted)
-	sum := sha256.Sum256([]byte(account.ServerURL + "\x00" + account.KeyType + "\x00" + account.PrivateKeyPEM + "\x00" + strings.Join(sorted, ",")))
+	sum := sha256.Sum256([]byte(account.ServerURL + "\x00" + account.KeyType + "\x00" + account.PrivateKeyPEM + "\x00" + string(keyType) + "\x00" + strings.Join(sorted, ",")))
 	return hex.EncodeToString(sum[:])
 }
 

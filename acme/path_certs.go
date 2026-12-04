@@ -29,6 +29,7 @@ func pathCerts(b *backend) []*framework.Path {
 			"resolvers":              {Type: framework.TypeCommaStringSlice, Description: "单次签发覆盖：自定义递归 DNS 服务器列表（如 223.5.5.5:53）。"},
 			"force":                  {Type: framework.TypeBool, Description: "强制签发全新证书：跳过精确缓存与覆盖复用分支，直接向 CA 申请。"},
 			"force_new":              {Type: framework.TypeBool, Description: "强制签发全新证书 (同 force)。"},
+			"preferred_chain":        {Type: framework.TypeString, Description: `单次签发覆盖：偏好证书链（RFC 8555 alternate chain，按 issuer CN 子串匹配，如 "ISRG Root X1"）。空=用 role 默认；无匹配时 CA 回退默认链。`},
 		},
 		ExistenceCheck: func(ctx context.Context, req *logical.Request, d *framework.FieldData) (bool, error) {
 			role, err := b.getRole(ctx, req.Storage, d.Get("role").(string))
@@ -162,7 +163,8 @@ func (b *backend) pathIssueCert(ctx context.Context, req *logical.Request, d *fr
 		return logical.ErrorResponse("account %q 不存在", role.Account), nil
 	}
 
-	key := cacheKey(account, domains)
+	keyT := resolveCertKeyType(role)
+	key := cacheKey(account, keyT, domains)
 
 	forceNew := false
 	if f, ok := d.GetOk("force"); ok {
@@ -252,7 +254,7 @@ func (b *backend) pathIssueCert(ctx context.Context, req *logical.Request, d *fr
 	// 1.9) 默认异步：挂靠同 (role, domains) 的未完成 job，或创建新 job 由
 	//      后台 Worker 驱动（spec §3）。validateNames/account 校验已前置完成。
 	if !d.Get("sync").(bool) {
-		return b.submitJobWithOverrides(ctx, req, roleName, role, cn, domains, ov)
+		return b.submitJobWithOverrides(ctx, req, roleName, role, cn, domains, ov, resolvePreferredChain(role, d))
 	}
 
 	// 2) sync=true：v0.1.0 同步契约。singleflight 防并发同 key 重复签发。executed 标记本调用者是否为
@@ -268,7 +270,7 @@ func (b *backend) pathIssueCert(ctx context.Context, req *logical.Request, d *fr
 	}
 	v, err, _ := b.issueGroup.Do(key, func() (interface{}, error) {
 		executed = true
-		return b.doIssue(ctx, req, roleName, role, account, cn, domains, key, ov, policy)
+		return b.doIssue(ctx, req, roleName, role, account, cn, domains, key, resolvePreferredChain(role, d), ov, policy)
 	})
 	if err != nil {
 		var conflict *kvConflictError
@@ -291,9 +293,72 @@ func (b *backend) pathIssueCert(ctx context.Context, req *logical.Request, d *fr
 	return resp, nil
 }
 
+// 证书密钥类型（cert.key_type）：role 级签发参数，决定证书公钥的算法与位数。
+// 默认 ECC P-256：当前公认的安全基线（TLS 证书场景 128-bit 安全强度足够），
+// 签发/握手最快、证书体积最小；P-384 仅在需要更长安全余量或合规要求时选；
+// RSA-3072 安全强度与 P-256 相当，但私钥/证书更大、握手 CPU 开销更高，仅在
+// 客户端必须 RSA（老设备兼容）时才值得——无此需求时不必选。名单不含 Ed25519：
+// 主流公共 CA（如 Let's Encrypt）尚不为终端证书签名提供 Ed25519 公钥。
+// 注意区分：账号身份密钥（account.key_type）的名单见 account.go keyTypes，
+// 二者语义无关、互不影响。
+const certKeyTypeDefault = "EC256"
+
+var certKeyTypes = map[string]certcrypto.KeyType{
+	"EC256":   certcrypto.EC256,
+	"EC384":   certcrypto.EC384,
+	"RSA2048": certcrypto.RSA2048,
+	"RSA3072": certcrypto.RSA3072,
+	"RSA4096": certcrypto.RSA4096,
+	"RSA8192": certcrypto.RSA8192,
+}
+
+// certKeyTypesHelp：白名单说明文案（错误提示与字段帮助共用，保持一致）。
+const certKeyTypesHelp = "EC256/EC384/RSA2048/RSA3072/RSA4096/RSA8192"
+
+// resolveCertKeyType：role.key_type → certcrypto.KeyType；空串（旧 role 条目
+// 零值）回退默认 EC256。未知值兜底回默认，保证签发不因配置漂移中断。
+func resolveCertKeyType(role *roleEntry) certcrypto.KeyType {
+	name := role.KeyType
+	if name == "" {
+		name = certKeyTypeDefault
+	}
+	if kt, ok := certKeyTypes[name]; ok {
+		return kt
+	}
+	return certKeyTypes[certKeyTypeDefault]
+}
+
+// resolvePreferredChain：请求级 preferred_chain 覆盖 role 级默认；最终为空
+// 表示接受 ACME 服务端默认链。
+func resolvePreferredChain(role *roleEntry, d *framework.FieldData) string {
+	if d != nil {
+		if v, ok := d.GetOk("preferred_chain"); ok {
+			if s := v.(string); s != "" {
+				return s
+			}
+		}
+	}
+	return role.PreferredChain
+}
+
+// newObtainRequest 组装 lego v5 逐请求签发参数。KeyType 与 PreferredChain
+// 均为 lego v5 移入 ObtainRequest 的逐请求字段（v4 时代为全局/无此能力）。
+func newObtainRequest(domains []string, keyType certcrypto.KeyType, preferredChain string) certificate.ObtainRequest {
+	return certificate.ObtainRequest{
+		Domains: domains,
+		Bundle:  true,
+		// lego v5 要求逐请求显式给出证书密钥类型（缺失时报
+		// "the key type is missing"）；role.key_type 为空时回退默认 ECC P-256。
+		KeyType: keyType,
+		// RFC 8555 alternate chain：按 issuer CN 子串匹配偏好链；无匹配或为
+		// 空时 CA 回退默认链。
+		PreferredChain: preferredChain,
+	}
+}
+
 // obtainCert：路由→实时凭据→provider→一次完整 ACME Obtain。issueFn 非空时
 // （测试注入）直接替代；错误文案与同步路径历史行为一致。
-func (b *backend) obtainCert(ctx context.Context, req *logical.Request, account *accountEntry, domains []string, ov *dns01Overrides) (*certificate.Resource, error) {
+func (b *backend) obtainCert(ctx context.Context, req *logical.Request, account *accountEntry, domains []string, ov *dns01Overrides, keyType certcrypto.KeyType, preferredChain string) (*certificate.Resource, error) {
 	if b.issueFn != nil {
 		return b.issueFn(ctx, req, account, domains)
 	}
@@ -324,13 +389,7 @@ func (b *backend) obtainCert(ctx context.Context, req *logical.Request, account 
 		return nil, fmt.Errorf("设置 DNS-01 provider: %w", err)
 	}
 
-	res, err := client.Certificate.Obtain(ctx, certificate.ObtainRequest{
-		Domains: domains,
-		Bundle:  true,
-		// lego v5 把证书密钥类型移到逐请求字段且无默认值（缺失时报
-		// "the key type is missing"）；v1 未暴露 role 级 key_type，统一 EC256。
-		KeyType: certcrypto.EC256,
-	})
+	res, err := client.Certificate.Obtain(ctx, newObtainRequest(domains, keyType, preferredChain))
 	if err != nil {
 		return nil, fmt.Errorf("ACME obtain: %w", err)
 	}
@@ -339,8 +398,10 @@ func (b *backend) obtainCert(ctx context.Context, req *logical.Request, account 
 
 // doIssue：obtainCert→缓存（Users=1 对应领导者 lease）→KV 输出→响应。
 // policy 控制 KV 输出占用冲突的处理（Enforce/Overwrite/BestEffort）。
-func (b *backend) doIssue(ctx context.Context, req *logical.Request, roleName string, role *roleEntry, account *accountEntry, cn string, domains []string, key string, ov *dns01Overrides, policy kvWritePolicy) (*logical.Response, error) {
-	res, err := b.obtainCert(ctx, req, account, domains, ov)
+// preferredChain 为调用方已解析的最终值（请求级覆盖或 role 默认）。
+func (b *backend) doIssue(ctx context.Context, req *logical.Request, roleName string, role *roleEntry, account *accountEntry, cn string, domains []string, key string, preferredChain string, ov *dns01Overrides, policy kvWritePolicy) (*logical.Response, error) {
+	keyT := resolveCertKeyType(role)
+	res, err := b.obtainCert(ctx, req, account, domains, ov, keyT, preferredChain)
 	if err != nil {
 		return nil, err
 	}
@@ -356,6 +417,7 @@ func (b *backend) doIssue(ctx context.Context, req *logical.Request, roleName st
 		PrivateKeyPEM:        string(res.PrivateKey),
 		CertificatePEM:       string(res.Certificate),
 		IssuerCertificatePEM: string(res.IssuerCertificate),
+		KeyType:              string(keyT),
 	}
 	// 继承上次成功写入位置：续期/重签时 BestEffort 冲突跳过需保留旧 Mount/Path 作为
 	// "最后成功写入位置"（撤销清理依赖它）；成功写入时会被 writeCertOutput 覆盖。
@@ -457,6 +519,11 @@ func (b *backend) issueResponse(entry *cacheEntry, key, account, role, kvPath st
 		"issuer_cert":     entry.IssuerCertificatePEM,
 		"url":             entry.CertURL,
 		"cert_stable_url": entry.CertStableURL,
+	}
+	// 证书算法展示字段：解析失败时省略（omitempty 语义）。
+	if keyAlg, sigAlg := parseCertAlgorithms(entry.CertificatePEM); keyAlg != "" {
+		data["key_algorithm"] = keyAlg
+		data["signature_algorithm"] = sigAlg
 	}
 	if kvPath != "" {
 		data["output_path"] = kvPath

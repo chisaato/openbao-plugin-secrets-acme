@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/go-acme/lego/v5/certificate"
+	"github.com/go-acme/lego/v5/certcrypto"
+	"github.com/openbao/openbao/sdk/v2/framework"
 	"github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/stretchr/testify/require"
 )
@@ -182,7 +184,7 @@ func fixtureAccountKey(t *testing.T, b *backend, ctx context.Context, s logical.
 	account, err := b.getAccount(ctx, s, "le")
 	require.NoError(t, err)
 	require.NotNil(t, account, "account %q 应存在", "le")
-	return cacheKey(account, domains)
+	return cacheKey(account, "EC256", domains)
 }
 
 // putFreshCacheEntry 预置一条新鲜（剩余寿命约 96% > 默认 70%）的缓存条目。
@@ -197,7 +199,7 @@ func putFreshCacheEntry(t *testing.T, b *backend, ctx context.Context, storage l
 		CertificatePEM: selfSignedCertFor(t, base.Add(-time.Hour), base.Add(24*time.Hour)),
 		PrivateKeyPEM:  "K", IssuerCertificatePEM: "I",
 	}
-	key := cacheKey(account, domains)
+	key := cacheKey(account, "EC256", domains)
 	require.NoError(t, b.cachePut(ctx, storage, key, entry))
 	return key
 }
@@ -235,7 +237,7 @@ func TestDisableCacheRoleSkipsCachePut(t *testing.T) {
 
 	account, err := b.getAccount(ctx, storage, "le")
 	require.NoError(t, err)
-	key := cacheKey(account, []string{"example.com"})
+	key := cacheKey(account, "EC256", []string{"example.com"})
 
 	issue := func(stage string) {
 		resp, err := b.HandleRequest(ctx, &logical.Request{
@@ -414,7 +416,7 @@ func TestIssueKVFailureDropsCacheEntry(t *testing.T) {
 	require.NoError(t, err)
 	account, err := b.getAccount(ctx, storage, "le")
 	require.NoError(t, err)
-	key := cacheKey(account, []string{"example.com"})
+	key := cacheKey(account, "EC256", []string{"example.com"})
 
 	b.kvWriter = &failingKVWriter{err: errors.New("kv unavailable")}
 
@@ -510,8 +512,129 @@ func TestDoIssueSetsRoleField(t *testing.T) {
 
 	account, err := b.getAccount(ctx, storage, "le")
 	require.NoError(t, err)
-	entry, err := b.cacheGet(ctx, storage, cacheKey(account, []string{"example.com"}))
+	entry, err := b.cacheGet(ctx, storage, cacheKey(account, "EC256", []string{"example.com"}))
 	require.NoError(t, err)
 	require.NotNil(t, entry)
 	require.Equal(t, "web", entry.Role)
+}
+
+// ---- preferred_chain / key_type（证书参数）----
+
+// TestObtainRequestCarriesPreferredChain：newObtainRequest 必须把偏好证书链与
+// 证书密钥类型透传给 lego v5 的逐请求 ObtainRequest 字段。
+func TestObtainRequestCarriesPreferredChain(t *testing.T) {
+	req := newObtainRequest([]string{"example.com"}, certcrypto.EC384, "ISRG Root X1")
+	require.Equal(t, []string{"example.com"}, req.Domains)
+	require.True(t, req.Bundle)
+	require.Equal(t, certcrypto.EC384, req.KeyType)
+	require.Equal(t, "ISRG Root X1", req.PreferredChain)
+
+	// 空偏好链 = 接受 ACME 服务端默认链
+	req = newObtainRequest([]string{"example.com"}, certcrypto.EC256, "")
+	require.Empty(t, req.PreferredChain)
+}
+
+// TestResolvePreferredChain：请求级 preferred_chain 覆盖 role 默认；未携带时
+// 回退 role 默认；二者皆空则接受服务端默认链。
+func TestResolvePreferredChain(t *testing.T) {
+	schema := map[string]*framework.FieldSchema{
+		"preferred_chain": {Type: framework.TypeString},
+	}
+	role := &roleEntry{PreferredChain: "ISRG Root X1"}
+
+	// 请求级覆盖
+	d := &framework.FieldData{Raw: map[string]interface{}{"preferred_chain": "YE1"}, Schema: schema}
+	require.Equal(t, "YE1", resolvePreferredChain(role, d))
+
+	// 未携带 → role 默认
+	d = &framework.FieldData{Raw: map[string]interface{}{}, Schema: schema}
+	require.Equal(t, "ISRG Root X1", resolvePreferredChain(role, d))
+
+	// 均空 → 服务端默认链（空串）
+	d = &framework.FieldData{Raw: map[string]interface{}{}, Schema: schema}
+	require.Empty(t, resolvePreferredChain(&roleEntry{}, d))
+}
+
+// TestRoleKeyTypeSwitchForcesReissue：role.key_type 参与 cacheKey——切换类型后
+// 同域名不再命中旧类型条目而是完整重签；旧 EC256 条目原样保留（引用计数不变）。
+func TestRoleKeyTypeSwitchForcesReissue(t *testing.T) {
+	b, storage := testBackendConfig(t)
+	ctx := context.Background()
+
+	role := &roleEntry{Account: "le", AllowedDomains: []string{"example.com"},
+		AllowBareDomains: true, CacheForRatio: 70}
+	putRoleFixture(t, ctx, storage, role)
+	oldKey := putFreshCacheEntry(t, b, ctx, storage, role, []string{"example.com"})
+
+	// 切换 role 密钥类型为 EC384
+	role.KeyType = "EC384"
+	putRoleFixture(t, ctx, storage, role)
+
+	calls := 0
+	stub := stubIssueFn(t)
+	b.issueFn = func(ctx context.Context, req *logical.Request, account *accountEntry, domains []string) (*certificate.Resource, error) {
+		calls++
+		return stub(ctx, req, account, domains)
+	}
+	resp, err := b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.CreateOperation, Path: "certs/web", Storage: storage,
+		ClientToken: "test-token",
+		Data:        map[string]interface{}{"common_name": "example.com", "sync": true},
+	})
+	require.NoError(t, err)
+	require.False(t, resp.IsError(), "签发应成功: %v", resp)
+	require.Equal(t, 1, calls, "EC384 请求不得命中 EC256 旧条目")
+
+	// 新条目落在与旧 key 不同的新 key 下，且 KeyType=EC384
+	account, err := b.getAccount(ctx, storage, "le")
+	require.NoError(t, err)
+	newKey := cacheKey(account, "EC384", []string{"example.com"})
+	require.NotEqual(t, oldKey, newKey)
+	entry, err := b.cacheGet(ctx, storage, newKey)
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	require.Equal(t, "EC384", entry.KeyType)
+
+	// 旧 EC256 条目未被触碰
+	old, err := b.cacheGet(ctx, storage, oldKey)
+	require.NoError(t, err)
+	require.NotNil(t, old)
+	require.Equal(t, 1, old.Users)
+}
+
+// TestPreferredChainNotInCacheKey：preferred_chain 是同一张证书的不同链形态，
+// 不参与 cacheKey——同 key 缓存命中不受偏好链变化影响（无 force 时命中旧条目）。
+func TestPreferredChainNotInCacheKey(t *testing.T) {
+	b, storage := testBackendConfig(t)
+	ctx := context.Background()
+
+	role := &roleEntry{Account: "le", AllowedDomains: []string{"example.com"},
+		AllowBareDomains: true, CacheForRatio: 70}
+	putRoleFixture(t, ctx, storage, role)
+	key := putFreshCacheEntry(t, b, ctx, storage, role, []string{"example.com"})
+
+	// role 层变更偏好链后，新鲜缓存仍然命中（Users++），不触发重签
+	role.PreferredChain = "ISRG Root X1"
+	putRoleFixture(t, ctx, storage, role)
+
+	calls := 0
+	stub := stubIssueFn(t)
+	b.issueFn = func(ctx context.Context, req *logical.Request, account *accountEntry, domains []string) (*certificate.Resource, error) {
+		calls++
+		return stub(ctx, req, account, domains)
+	}
+	resp, err := b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.CreateOperation, Path: "certs/web", Storage: storage,
+		ClientToken: "test-token",
+		Data:        map[string]interface{}{"common_name": "example.com", "sync": true},
+	})
+	require.NoError(t, err)
+	require.False(t, resp.IsError(), "命中应成功: %v", resp)
+	require.Equal(t, 0, calls, "偏好链变更不得触发重签")
+	require.Equal(t, true, resp.Data["reused"])
+
+	updated, err := b.cacheGet(ctx, storage, key)
+	require.NoError(t, err)
+	require.NotNil(t, updated)
+	require.Equal(t, 2, updated.Users)
 }

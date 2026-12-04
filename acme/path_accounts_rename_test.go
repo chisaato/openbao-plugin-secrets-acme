@@ -121,7 +121,7 @@ func TestAccountRenameMigratesCache(t *testing.T) {
 
 	domains := []string{"a.com"}
 	// cacheKey 不含账户名，改名后 key 保持不变。
-	key := cacheKey(account, domains)
+	key := cacheKey(account, "EC256", domains)
 	require.NoError(t, s.Put(ctx, &logical.StorageEntry{
 		Key: storageKeyCache + key,
 		Value: mustJSON(t, &cacheEntry{
@@ -213,7 +213,7 @@ func TestAccountRenameNoKVMigration(t *testing.T) {
 	putRoleRaw(t, ctx, s, "r", role)
 
 	domains := []string{"a.com"}
-	key := cacheKey(account, domains)
+	key := cacheKey(account, "EC256", domains)
 	require.NoError(t, s.Put(ctx, &logical.StorageEntry{
 		Key: storageKeyCache + key,
 		Value: mustJSON(t, &cacheEntry{

@@ -122,3 +122,46 @@ func TestFindReusableEntryGuards(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, entry, "disable_cert_reuse 不得复用")
 }
+
+// TestFindReusableEntryKeyTypes：覆盖复用必须过滤证书密钥类型——返回证书的
+// 公钥类型须符合请求 role 配置。旧条目 KeyType=""（历史统一 EC256）视为
+// EC256，可被默认 role 复用；preferred_chain 不参与过滤（同证书不同链形态）。
+func TestFindReusableEntryKeyTypes(t *testing.T) {
+	b, storage := testBackend(t, NewFakeCredentialLoader(nil))
+	ctx := context.Background()
+	role := &roleEntry{Account: "le", AllowedDomains: []string{"example.com"},
+		AllowBareDomains: true, AllowSubdomains: true, CacheForRatio: 70}
+	putRoleFixture(t, ctx, storage, role)
+
+	// 泛域名 EC384 条目（模拟其他 role 以新 key_type 签发）
+	wildRole := &roleEntry{Account: "le", AllowedDomains: []string{"example.com"},
+		AllowBareDomains: true, CacheForRatio: 70, KeyType: "EC384"}
+	key := putFreshCacheEntry(t, b, ctx, storage, wildRole, []string{"*.example.com"})
+	require.NoError(t, b.cacheUpdate(ctx, storage, key, func(e *cacheEntry) *cacheEntry {
+		e.Role = "wild"
+		e.KeyType = "EC384"
+		return e
+	}))
+
+	// 请求 role 默认 EC256 → 类型不一致，不复用
+	entry, _, err := b.findReusableEntry(ctx, storage, role, []string{"sub.example.com"})
+	require.NoError(t, err)
+	require.Nil(t, entry, "证书密钥类型不一致不得复用")
+
+	// 请求 role EC384 → 复用
+	ec384Role := &roleEntry{Account: "le", AllowedDomains: []string{"example.com"},
+		AllowBareDomains: true, AllowSubdomains: true, CacheForRatio: 70, KeyType: "EC384"}
+	entry, k, err := b.findReusableEntry(ctx, storage, ec384Role, []string{"sub.example.com"})
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	require.Equal(t, key, k)
+
+	// 旧条目 KeyType=""（历史 EC256）→ 对默认 EC256 role 可复用
+	require.NoError(t, b.cacheUpdate(ctx, storage, key, func(e *cacheEntry) *cacheEntry {
+		e.KeyType = ""
+		return e
+	}))
+	entry, _, err = b.findReusableEntry(ctx, storage, role, []string{"sub.example.com"})
+	require.NoError(t, err)
+	require.NotNil(t, entry, "旧条目（空 KeyType=EC256）对默认 role 可复用")
+}

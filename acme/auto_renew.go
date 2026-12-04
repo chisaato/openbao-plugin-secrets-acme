@@ -147,7 +147,8 @@ func (b *backend) renewEntry(ctx context.Context, st logical.Storage, key, roleN
 	// runJob 同款合成请求：真实 credLoader/kvWriter 忽略 ClientToken，以
 	// 插件服务身份执行（env BAO_ADDR/BAO_TOKEN）。
 	workerReq := &logical.Request{Storage: st, ClientToken: "auto-renew-worker"}
-	res, err := b.obtainCert(ctx, workerReq, account, cur.Domains, nil)
+	keyT := resolveCertKeyType(role)
+	res, err := b.obtainCert(ctx, workerReq, account, cur.Domains, nil, keyT, role.PreferredChain)
 	if err != nil {
 		return nil, fmt.Errorf("ACME 重签: %w", err)
 	}
@@ -161,6 +162,7 @@ func (b *backend) renewEntry(ctx context.Context, st logical.Storage, key, roleN
 		e.PrivateKeyPEM = string(res.PrivateKey)
 		e.CertificatePEM = string(res.Certificate)
 		e.IssuerCertificatePEM = string(res.IssuerCertificate)
+		e.KeyType = string(keyT)
 		swapped = e
 		return e
 	}); uerr != nil {
@@ -177,6 +179,7 @@ func (b *backend) renewEntry(ctx context.Context, st logical.Storage, key, roleN
 			PrivateKeyPEM:        string(res.PrivateKey),
 			CertificatePEM:       string(res.Certificate),
 			IssuerCertificatePEM: string(res.IssuerCertificate),
+			KeyType:              string(keyT),
 			// 删除前条目的最后成功写入位置仍有效，继承以保撤销清理语义。
 			OutputKVMount:        cur.OutputKVMount,
 			OutputKVPath:         cur.OutputKVPath,

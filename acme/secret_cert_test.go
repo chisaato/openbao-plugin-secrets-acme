@@ -3,7 +3,11 @@ package acme
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"strings"
@@ -44,7 +48,7 @@ func seedCacheEntry(t *testing.T, b *backend, ctx context.Context, storage logic
 		Users: users, Account: "le", CN: "example.com", Domains: []string{"example.com"},
 		CertificatePEM: selfSignedCertFor(t, notBefore, notAfter),
 	}
-	key := cacheKey(account, []string{"example.com"})
+	key := cacheKey(account, "EC256", []string{"example.com"})
 	require.NoError(t, b.cachePut(ctx, storage, key, entry))
 	return key
 }
@@ -300,7 +304,7 @@ func TestIssueSingleflightWaitersRefcount(t *testing.T) {
 
 	account, err := b.getAccount(ctx, storage, "le")
 	require.NoError(t, err)
-	key := cacheKey(account, []string{"example.com"})
+	key := cacheKey(account, "EC256", []string{"example.com"})
 
 	for i := 0; i < n; i++ {
 		r := <-results
@@ -327,7 +331,7 @@ func TestRenewReissueWaitersRefcount(t *testing.T) {
 	account, err := b.getAccount(ctx, storage, "le")
 	require.NoError(t, err)
 	domains := []string{"example.com"}
-	key := cacheKey(account, domains)
+	key := cacheKey(account, "EC256", domains)
 	base := time.Now()
 	require.NoError(t, b.cachePut(ctx, storage, key, &cacheEntry{
 		Users: 2, Account: "le", CN: domains[0], Domains: domains,
@@ -432,4 +436,94 @@ func TestRenewRoleRenamedFallback(t *testing.T) {
 	require.NotNil(t, resp)
 	require.False(t, resp.IsError())
 	require.Equal(t, "new-r", resp.Secret.InternalData["role"])
+}
+
+// ---- key_type / preferred_chain（pebble E2E）----
+
+// TestIssueRoleKeyTypeP384：role.key_type=EC384 走真实 pebble 签发，响应与
+// 缓存条目均为 P-384 证书（key_algorithm 展示 + x509 公钥曲线双验证）。
+func TestIssueRoleKeyTypeP384(t *testing.T) {
+	b, storage, _ := setupObtainable(t)
+	ctx := context.Background()
+
+	// role 更新为 EC384
+	resp, err := b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.UpdateOperation, Path: "roles/web", Storage: storage,
+		ClientToken: "test-token",
+		Data: map[string]interface{}{
+			"account":            "le",
+			"allowed_domains":    "example.com",
+			"allow_bare_domains": true,
+			"allow_subdomains":   true,
+			"key_type":           "EC384",
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, resp.IsError(), "role update: %v", resp)
+
+	resp, err = b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.CreateOperation, Path: "certs/web", Storage: storage,
+		ClientToken: "test-token",
+		Data:        map[string]interface{}{"common_name": "example.com", "sync": true},
+	})
+	require.NoError(t, err)
+	require.False(t, resp.IsError(), "签发应成功: %v", resp)
+
+	// 展示字段：响应直接给出 P-384
+	require.Equal(t, "ECDSA P-384", resp.Data["key_algorithm"])
+
+	// 实证：解码 PEM 验证公钥曲线确为 P-384
+	block, _ := pem.Decode([]byte(resp.Data["certificate"].(string)))
+	require.NotNil(t, block)
+	cert, err := x509.ParseCertificate(block.Bytes)
+	require.NoError(t, err)
+	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	require.True(t, ok, "公钥应为 ECDSA")
+	require.True(t, pub.Curve == elliptic.P384(), "曲线应为 P-384，实际 %s", pub.Curve.Params().Name)
+}
+
+// TestIssuePreferredChainFallback：pebble 只提供默认链时，请求一个不存在的
+// 偏好链不应导致签发失败（lego 回落默认链）；请求级 preferred_chain 可在
+// force=true 下覆盖 role 默认并成功重签。
+func TestIssuePreferredChainFallback(t *testing.T) {
+	b, storage, _ := setupObtainable(t)
+	ctx := context.Background()
+
+	// role 默认链设为 pebble 上不存在的链
+	resp, err := b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.UpdateOperation, Path: "roles/web", Storage: storage,
+		ClientToken: "test-token",
+		Data: map[string]interface{}{
+			"account":            "le",
+			"allowed_domains":    "example.com",
+			"allow_bare_domains": true,
+			"allow_subdomains":   true,
+			"preferred_chain":    "NoSuchChain-XYZ",
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, resp.IsError(), "role update: %v", resp)
+
+	resp, err = b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.CreateOperation, Path: "certs/web", Storage: storage,
+		ClientToken: "test-token",
+		Data:        map[string]interface{}{"common_name": "example.com", "sync": true},
+	})
+	require.NoError(t, err)
+	require.False(t, resp.IsError(), "偏好链不存在时应回落默认链成功: %v", resp)
+
+	// force=true + 请求级覆盖（仍指向不存在的链，验证透传后依旧成功签发）
+	resp, err = b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.CreateOperation, Path: "certs/web", Storage: storage,
+		ClientToken: "test-token",
+		Data: map[string]interface{}{
+			"common_name":     "example.com",
+			"sync":            true,
+			"force":           true,
+			"preferred_chain": "NoSuchChain-ABC",
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, resp.IsError(), "force 重签应成功: %v", resp)
+	require.NotEmpty(t, resp.Data["certificate"])
 }

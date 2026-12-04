@@ -77,7 +77,7 @@ func TestRunJobCompletes(t *testing.T) {
 	require.NoError(t, err)
 	domains := []string{"example.com"}
 	job := &jobEntry{ID: "job1", Role: "web", Account: role.Account, CN: domains[0],
-		Domains: domains, CacheKey: cacheKey(account, domains), Status: jobPending,
+		Domains: domains, CacheKey: cacheKey(account, "EC256", domains), Status: jobPending,
 		CreatedAt: time.Now().UTC()}
 	require.NoError(t, b.jobUpdate(ctx, storage, job))
 
@@ -358,4 +358,31 @@ func TestE2EAsyncIssuanceAndReuse(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, resp3.IsError())
 	require.Equal(t, true, resp3.Data["reused"])
+}
+
+// TestSubmitJobPersistsPreferredChain：异步签发提交时须把解析后的偏好链持久化
+// 进 job 条目（worker 可能晚于 role 变更执行，须以提交时点为准）。
+func TestSubmitJobPersistsPreferredChain(t *testing.T) {
+	b, storage, ctx := jobFixture(t)
+
+	role, err := b.getRole(ctx, storage, "web")
+	require.NoError(t, err)
+	role.PreferredChain = "ISRG Root X1"
+	putRoleFixture(t, ctx, storage, role)
+
+	resp, err := b.submitJob(ctx, &logical.Request{Storage: storage, ClientToken: "test-token"},
+		"web", role, "example.com", []string{"example.com"})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	jobID, ok := resp.Data["job_id"].(string)
+	require.True(t, ok)
+	require.NotEmpty(t, jobID)
+
+	var job jobEntry
+	item, err := storage.Get(ctx, storageKeyJobs+jobID)
+	require.NoError(t, err)
+	require.NotNil(t, item)
+	require.NoError(t, item.DecodeJSON(&job))
+	require.Equal(t, "ISRG Root X1", job.PreferredChain)
 }

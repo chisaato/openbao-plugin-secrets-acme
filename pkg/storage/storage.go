@@ -54,7 +54,7 @@ type AccountEntry struct {
 	DNSProviders     []DNSProviderRef `json:"dns_providers"`
 }
 
-// RoleEntry：签发策略（域名白名单、缓存策略、KV 输出目标）。
+// RoleEntry：签发策略（域名白名单、缓存策略、证书参数、KV 输出目标）。
 type RoleEntry struct {
 	Account          string   `json:"account"`
 	AllowedDomains   []string `json:"allowed_domains"`
@@ -65,6 +65,12 @@ type RoleEntry struct {
 	DisableCertReuse bool     `json:"disable_cert_reuse"`
 	CacheForRatio    int      `json:"cache_for_ratio"`
 	OutputKVMount    string   `json:"output_kv_mount"`
+	// KeyType：证书密钥类型（ECC/ECDSA P-256 为默认基线，见 path_roles.go）。
+	// 空串视为 "EC256"（旧条目零值回退）。
+	KeyType string `json:"key_type"`
+	// PreferredChain：偏好的证书链（RFC 8555 alternate chain，按 issuer CN
+	// 子串匹配，如 "ISRG Root X1"）。空=使用 ACME 服务端默认链。
+	PreferredChain string `json:"preferred_chain,omitempty"`
 }
 
 // DNSProviderEntry 是 dns-providers/{name} 的持久化记录。
@@ -95,6 +101,9 @@ type JobEntry struct {
 	SkipPropagationCheck *bool                `json:"skip_propagation_check,omitempty"`
 	PropagationWait      *int                 `json:"propagation_wait,omitempty"`
 	Resolvers            []string             `json:"resolvers,omitempty"`
+	// PreferredChain：提交时已解析（role 默认已应用）的偏好证书链；空=旧任务
+	// （驱动时回退 role 当前值）或服务端默认链。
+	PreferredChain string `json:"preferred_chain,omitempty"`
 }
 
 // CacheEntry：共享证书条目；Users 为引用计数。
@@ -125,6 +134,9 @@ type CacheEntry struct {
 	// OutputKVPathOverride：link 指定的 KV 数据路径（mount 内路径段）。空=派生
 	// certs/{certID}。
 	OutputKVPathOverride string `json:"output_kv_path_override,omitempty"`
+	// KeyType：证书密钥类型（"EC256" 等）。参与 cacheKey 派生；空=旧条目
+	// （EC256，与历史硬编码行为一致）。
+	KeyType string `json:"key_type,omitempty"`
 }
 
 // --- Account CRUD ---

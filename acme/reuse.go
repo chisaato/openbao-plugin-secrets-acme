@@ -45,12 +45,16 @@ func domainsCovered(entryDomains, requestDomains []string) bool {
 
 // findReusableEntry：account 级覆盖复用扫描（spec §5）。过滤链：
 // role 开关（disable_cache/disable_cert_reuse）→ 条目来源（Role 非空、
-// 同 account）→ 新鲜度（按请求 role 的 CacheForRatio）→ 全域名覆盖。
+// 同 account）→ 新鲜度（按请求 role 的 CacheForRatio）→ 全域名覆盖 →
+// 证书密钥类型一致（空=旧条目按默认 EC256）。
 // 未命中返回 (nil, "", nil)。
+// 注意：preferred_chain 不参与过滤——同一张叶子证书的不同链形态视为等价，
+// 复用返回条目里上次保存的链。
 func (b *backend) findReusableEntry(ctx context.Context, s logical.Storage, role *roleEntry, domains []string) (*cacheEntry, string, error) {
 	if role.DisableCache || role.DisableCertReuse {
 		return nil, "", nil
 	}
+	roleKeyT := string(resolveCertKeyType(role))
 	keys, err := s.List(ctx, storageKeyCache)
 	if err != nil {
 		return nil, "", err
@@ -74,6 +78,15 @@ func (b *backend) findReusableEntry(ctx context.Context, s logical.Storage, role
 			continue
 		}
 		if !domainsCovered(entry.Domains, domains) {
+			continue
+		}
+		// 条目密钥类型：空=旧条目（历史行为统一 EC256）；与请求 role 的
+		// 生效类型不一致时不复用（返回的证书公钥类型必须符合 role 配置）。
+		entryKeyT := entry.KeyType
+		if entryKeyT == "" {
+			entryKeyT = certKeyTypeDefault
+		}
+		if entryKeyT != roleKeyT {
 			continue
 		}
 		return &entry, k, nil

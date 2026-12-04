@@ -127,13 +127,20 @@ func (b *backend) runJob(ctx context.Context, st logical.Storage, job *jobEntry)
 		}
 	}
 
-	res, err := b.obtainCert(ctx, workerReq, account, job.Domains, ov)
+	// preferred_chain：job 提交时已解析（请求级覆盖或 role 默认已应用）；旧
+	// 任务零值空串回退 role 当前值。
+	chain := job.PreferredChain
+	if chain == "" {
+		chain = role.PreferredChain
+	}
+	res, err := b.obtainCert(ctx, workerReq, account, job.Domains, ov, resolveCertKeyType(role), chain)
 	if err != nil {
 		fail("签发失败: %v", err)
 		return
 	}
 
-	key := cacheKey(account, job.Domains) // 以驱动时的 account 现值计算(账号身份不变则 key 稳定)
+	keyT := resolveCertKeyType(role)
+	key := cacheKey(account, keyT, job.Domains) // 以驱动时的 account/key_type 现值计算(账号身份不变则 key 稳定)
 	entry := &cacheEntry{
 		// 不变式（spec §7）：异步完成无 lease 持引用 → Users=0；
 		// 后续每次精确命中/覆盖复用再 Users++。
@@ -147,6 +154,7 @@ func (b *backend) runJob(ctx context.Context, st logical.Storage, job *jobEntry)
 		PrivateKeyPEM:        string(res.PrivateKey),
 		CertificatePEM:       string(res.Certificate),
 		IssuerCertificatePEM: string(res.IssuerCertificate),
+		KeyType:              string(keyT),
 	}
 	if !role.DisableCache {
 		if err := b.cachePut(ctx, st, key, entry); err != nil {
@@ -262,11 +270,12 @@ func (b *backend) jobResponse(job *jobEntry) *logical.Response {
 }
 
 // submitJob：去重挂靠或创建 job 并启动 Worker（spec §3/§5.4）。
+// preferredChain 取 role 当前默认。
 func (b *backend) submitJob(ctx context.Context, req *logical.Request, roleName string, role *roleEntry, cn string, domains []string) (*logical.Response, error) {
-	return b.submitJobWithOverrides(ctx, req, roleName, role, cn, domains, nil)
+	return b.submitJobWithOverrides(ctx, req, roleName, role, cn, domains, nil, role.PreferredChain)
 }
 
-func (b *backend) submitJobWithOverrides(ctx context.Context, req *logical.Request, roleName string, role *roleEntry, cn string, domains []string, ov *dns01Overrides) (*logical.Response, error) {
+func (b *backend) submitJobWithOverrides(ctx context.Context, req *logical.Request, roleName string, role *roleEntry, cn string, domains []string, ov *dns01Overrides, preferredChain string) (*logical.Response, error) {
 	existing, err := b.findActiveJob(ctx, req.Storage, roleName, domains)
 	if err != nil {
 		return nil, err
@@ -282,6 +291,7 @@ func (b *backend) submitJobWithOverrides(ctx context.Context, req *logical.Reque
 	if account == nil {
 		return logical.ErrorResponse("account %q 不存在", role.Account), nil
 	}
+	keyT := resolveCertKeyType(role)
 	id, err := newJobID()
 	if err != nil {
 		return nil, err
@@ -290,8 +300,9 @@ func (b *backend) submitJobWithOverrides(ctx context.Context, req *logical.Reque
 	job := &jobEntry{
 		ID: id, Role: roleName, Account: role.Account,
 		CN: cn, AltNames: domains[1:], Domains: domains,
-		CacheKey: cacheKey(account, domains),
-		Status:   jobPending, CreatedAt: now, UpdatedAt: now,
+		CacheKey:       cacheKey(account, keyT, domains),
+		PreferredChain: preferredChain,
+		Status:         jobPending, CreatedAt: now, UpdatedAt: now,
 	}
 	if ov != nil {
 		job.SkipPropagationCheck = ov.SkipPropagationCheck

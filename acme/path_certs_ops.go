@@ -173,6 +173,12 @@ type certSummary struct {
 	OutputKVPath   string   `json:"output_kv_path,omitempty"`
 	NotBefore      string   `json:"not_before,omitempty"`
 	NotAfter       string   `json:"not_after,omitempty"`
+	// KeyAlgorithm：公钥算法与位数/曲线（如 "ECDSA P-256"、"RSA 3072"）；
+	// 解析失败时省略。
+	KeyAlgorithm string `json:"key_algorithm,omitempty"`
+	// SignatureAlgorithm：签名算法（如 "ECDSA-SHA256"、"SHA256-RSA"）；
+	// 解析失败时省略。
+	SignatureAlgorithm string `json:"signature_algorithm,omitempty"`
 }
 
 // resolveOutputKVPath：展示用完整 KV 路径。条目记录的 OutputKVPath 优先；旧条目
@@ -230,18 +236,21 @@ func (b *backend) pathCertListAll(ctx context.Context, req *logical.Request, d *
 			continue
 		}
 		nb, na := parseCertDates(entry.CertificatePEM)
+		keyAlg, sigAlg := parseCertAlgorithms(entry.CertificatePEM)
 		results = append(results, certSummary{
-			ID:             k,
-			CertID:         k,
-			CacheKey:       k,
-			CommonName:     entry.CN,
-			Domains:        entry.Domains,
-			Role:           entry.Role,
-			Account:        entry.Account,
-			OutputKVStatus: entry.OutputKVStatus,
-			OutputKVPath:   resolveOutputKVPath(entry, k),
-			NotBefore:      nb,
-			NotAfter:       na,
+			ID:                 k,
+			CertID:             k,
+			CacheKey:           k,
+			CommonName:         entry.CN,
+			Domains:            entry.Domains,
+			Role:               entry.Role,
+			Account:            entry.Account,
+			OutputKVStatus:     entry.OutputKVStatus,
+			OutputKVPath:       resolveOutputKVPath(entry, k),
+			NotBefore:          nb,
+			NotAfter:           na,
+			KeyAlgorithm:       keyAlg,
+			SignatureAlgorithm: sigAlg,
 		})
 		cnList = append(cnList, entry.CN)
 	}
@@ -272,18 +281,21 @@ func (b *backend) pathCertListByRole(ctx context.Context, req *logical.Request, 
 			continue
 		}
 		nb, na := parseCertDates(entry.CertificatePEM)
+		keyAlg, sigAlg := parseCertAlgorithms(entry.CertificatePEM)
 		results = append(results, certSummary{
-			ID:             k,
-			CertID:         k,
-			CacheKey:       k,
-			CommonName:     entry.CN,
-			Domains:        entry.Domains,
-			Role:           entry.Role,
-			Account:        entry.Account,
-			OutputKVStatus: entry.OutputKVStatus,
-			OutputKVPath:   resolveOutputKVPath(entry, k),
-			NotBefore:      nb,
-			NotAfter:       na,
+			ID:                 k,
+			CertID:             k,
+			CacheKey:           k,
+			CommonName:         entry.CN,
+			Domains:            entry.Domains,
+			Role:               entry.Role,
+			Account:            entry.Account,
+			OutputKVStatus:     entry.OutputKVStatus,
+			OutputKVPath:       resolveOutputKVPath(entry, k),
+			NotBefore:          nb,
+			NotAfter:           na,
+			KeyAlgorithm:       keyAlg,
+			SignatureAlgorithm: sigAlg,
 		})
 		cnList = append(cnList, entry.CN)
 	}
@@ -328,6 +340,7 @@ func (b *backend) pathCertGet(ctx context.Context, req *logical.Request, d *fram
 	}
 
 	nb, na := parseCertDates(entry.CertificatePEM)
+	keyAlg, sigAlg := parseCertAlgorithms(entry.CertificatePEM)
 	role, _ := b.getRole(ctx, req.Storage, roleName)
 	needsRenew := false
 	if role != nil {
@@ -335,21 +348,23 @@ func (b *backend) pathCertGet(ctx context.Context, req *logical.Request, d *fram
 	}
 
 	data := map[string]any{
-		"id":              key,
-		"cert_id":         key,
-		"common_name":     entry.CN,
-		"domains":         entry.Domains,
-		"role":            entry.Role,
-		"account":         entry.Account,
-		"certificate":     entry.CertificatePEM,
-		"private_key":     entry.PrivateKeyPEM,
-		"issuer_cert":     entry.IssuerCertificatePEM,
-		"url":             entry.CertURL,
-		"cert_stable_url": entry.CertStableURL,
-		"not_before":      nb,
-		"not_after":       na,
-		"needs_renewal":   needsRenew,
-		"cache_key":       key,
+		"id":                  key,
+		"cert_id":             key,
+		"common_name":         entry.CN,
+		"domains":             entry.Domains,
+		"role":                entry.Role,
+		"account":             entry.Account,
+		"certificate":         entry.CertificatePEM,
+		"private_key":         entry.PrivateKeyPEM,
+		"issuer_cert":         entry.IssuerCertificatePEM,
+		"url":                 entry.CertURL,
+		"cert_stable_url":     entry.CertStableURL,
+		"not_before":          nb,
+		"not_after":           na,
+		"needs_renewal":       needsRenew,
+		"cache_key":           key,
+		"key_algorithm":       keyAlg,
+		"signature_algorithm": sigAlg,
 	}
 	for k, v := range outputKVFields(entry, key) {
 		data[k] = v
@@ -422,6 +437,7 @@ func (b *backend) pathCertGetByID(ctx context.Context, req *logical.Request, d *
 	}
 
 	nb, na := parseCertDates(entry.CertificatePEM)
+	keyAlg, sigAlg := parseCertAlgorithms(entry.CertificatePEM)
 	role, _ := b.getRole(ctx, req.Storage, entry.Role)
 	needsRenew := false
 	if role != nil {
@@ -429,21 +445,23 @@ func (b *backend) pathCertGetByID(ctx context.Context, req *logical.Request, d *
 	}
 
 	data := map[string]any{
-		"id":              certID,
-		"cert_id":         certID,
-		"common_name":     entry.CN,
-		"domains":         entry.Domains,
-		"role":            entry.Role,
-		"account":         entry.Account,
-		"certificate":     entry.CertificatePEM,
-		"private_key":     entry.PrivateKeyPEM,
-		"issuer_cert":     entry.IssuerCertificatePEM,
-		"url":             entry.CertURL,
-		"cert_stable_url": entry.CertStableURL,
-		"not_before":      nb,
-		"not_after":       na,
-		"needs_renewal":   needsRenew,
-		"cache_key":       certID,
+		"id":                  certID,
+		"cert_id":             certID,
+		"common_name":         entry.CN,
+		"domains":             entry.Domains,
+		"role":                entry.Role,
+		"account":             entry.Account,
+		"certificate":         entry.CertificatePEM,
+		"private_key":         entry.PrivateKeyPEM,
+		"issuer_cert":         entry.IssuerCertificatePEM,
+		"url":                 entry.CertURL,
+		"cert_stable_url":     entry.CertStableURL,
+		"not_before":          nb,
+		"not_after":           na,
+		"needs_renewal":       needsRenew,
+		"cache_key":           certID,
+		"key_algorithm":       keyAlg,
+		"signature_algorithm": sigAlg,
 	}
 	for k, v := range outputKVFields(entry, certID) {
 		data[k] = v
@@ -564,9 +582,10 @@ func (b *backend) pathCertRenewExplicit(ctx context.Context, req *logical.Reques
 		return logical.ErrorResponse("account %q 不存在", role.Account), nil
 	}
 
-	key := cacheKey(account, entry.Domains)
+	keyT := resolveCertKeyType(role)
+	key := cacheKey(account, keyT, entry.Domains)
 	v, err, _ := b.issueGroup.Do(key, func() (any, error) {
-		return b.doIssue(ctx, req, roleName, role, account, entry.CN, entry.Domains, key, nil, kvPolicyBestEffort)
+		return b.doIssue(ctx, req, roleName, role, account, entry.CN, entry.Domains, key, role.PreferredChain, nil, kvPolicyBestEffort)
 	})
 	if err != nil {
 		return logical.ErrorResponse("续订失败: %v", err), nil

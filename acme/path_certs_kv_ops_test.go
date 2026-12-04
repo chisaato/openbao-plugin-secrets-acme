@@ -28,7 +28,7 @@ func seedKVOpEntry(t *testing.T, b *backend, ctx context.Context, s logical.Stor
 	}
 	account, err := b.getAccount(ctx, s, role.Account)
 	require.NoError(t, err)
-	key := cacheKey(account, entry.Domains)
+	key := cacheKey(account, "EC256", entry.Domains)
 	require.NoError(t, b.cachePut(ctx, s, key, entry))
 	return key
 }

@@ -249,3 +249,87 @@ func TestRoleDisableCertReuseField(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, false, resp.Data["disable_cert_reuse"])
 }
+
+// TestRoleKeyTypeAndPreferredChain：role 级证书参数（key_type/preferred_chain）
+// 的 CRUD、白名单校验与部分更新保留语义。
+func TestRoleKeyTypeAndPreferredChain(t *testing.T) {
+	env := startPebble(t)
+	b, storage := testBackend(t, NewFakeCredentialLoader(nil))
+	ctx := context.Background()
+
+	_, err := b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.CreateOperation, Path: "accounts/le",
+		Storage: storage, Data: accountData(env.DirURL),
+	})
+	require.NoError(t, err)
+
+	// 创建：显式 key_type + preferred_chain
+	resp, err := b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.CreateOperation, Path: "roles/web",
+		Storage: storage,
+		Data: map[string]interface{}{
+			"account":         "le",
+			"allowed_domains": "example.com",
+			"key_type":        "EC384",
+			"preferred_chain": "ISRG Root X1",
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, resp != nil && resp.IsError(), "create: %v", resp)
+
+	resp, err = b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.ReadOperation, Path: "roles/web", Storage: storage,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "EC384", resp.Data["key_type"])
+	require.Equal(t, "ISRG Root X1", resp.Data["preferred_chain"])
+
+	// 非法 key_type → 报错（携带 Required 字段以穿过框架校验）
+	resp, err = b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.UpdateOperation, Path: "roles/web",
+		Storage: storage,
+		Data: map[string]interface{}{
+			"account":         "le",
+			"allowed_domains": "example.com",
+			"key_type":        "Ed25519",
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, resp.IsError())
+	require.Contains(t, resp.Error().Error(), "key_type 必须是")
+
+	// 部分更新：不带 key_type/preferred_chain → 保留旧值
+	resp, err = b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.UpdateOperation, Path: "roles/web",
+		Storage: storage,
+		Data: map[string]interface{}{
+			"account":         "le",
+			"allowed_domains": "example.com,example.org",
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, resp != nil && resp.IsError(), "update: %v", resp)
+	role, err := b.getRole(ctx, storage, "web")
+	require.NoError(t, err)
+	require.Equal(t, "EC384", role.KeyType)
+	require.Equal(t, "ISRG Root X1", role.PreferredChain)
+	require.Equal(t, []string{"example.com", "example.org"}, role.AllowedDomains)
+
+	// 创建不携带 → 默认 EC256、链空
+	resp, err = b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.CreateOperation, Path: "roles/def",
+		Storage: storage,
+		Data: map[string]interface{}{
+			"account":         "le",
+			"allowed_domains": "example.com",
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, resp != nil && resp.IsError(), "create def: %v", resp)
+	resp, err = b.HandleRequest(ctx, &logical.Request{
+		Operation: logical.ReadOperation, Path: "roles/def", Storage: storage,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "EC256", resp.Data["key_type"])
+	require.Empty(t, resp.Data["preferred_chain"])
+}

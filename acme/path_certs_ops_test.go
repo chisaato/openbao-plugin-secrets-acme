@@ -51,6 +51,9 @@ func TestPathCertsExtended(t *testing.T) {
 	require.Len(t, certs, 1)
 	assert.Equal(t, "example.com", certs[0].CommonName)
 	assert.Equal(t, "testrole", certs[0].Role)
+	// 证书算法展示字段：条目证书为 ECDSA P-256 自签（selfSignedCertFor）
+	assert.Equal(t, "ECDSA P-256", certs[0].KeyAlgorithm)
+	assert.Equal(t, "ECDSA-SHA256", certs[0].SignatureAlgorithm)
 
 	// 2. LIST certs/testrole/list
 	respRole, err := b.HandleRequest(ctx, &logical.Request{
@@ -74,6 +77,8 @@ func TestPathCertsExtended(t *testing.T) {
 	require.NotNil(t, respGet)
 	assert.Equal(t, "example.com", respGet.Data["common_name"])
 	assert.Equal(t, "testrole", respGet.Data["role"])
+	assert.Equal(t, "ECDSA P-256", respGet.Data["key_algorithm"])
+	assert.Equal(t, "ECDSA-SHA256", respGet.Data["signature_algorithm"])
 	assert.Contains(t, respGet.Data["certificate"], "CERTIFICATE")
 
 	// 4. DELETE (Revoke) certs/testrole/example.com
